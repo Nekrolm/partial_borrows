@@ -1,16 +1,17 @@
-//! `#[partial_borrows] impl`: a helper and a carrier for every method.
+//! `#[partial_borrows] impl`: a helper and a carrier for every method. The
+//! helper has the method's body; the method itself only calls the helper.
 
 use crate::names;
 use crate::rewrite::{Declared, Rewriter, Var};
 use proc_macro2::{Group, Ident, Span, TokenStream, TokenTree};
-use quote::{format_ident, quote, ToTokens};
+use quote::{format_ident, quote, quote_spanned, ToTokens};
 use syn::parse::{ParseStream, Parser};
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit_mut::{self, VisitMut};
 use syn::{
-    Attribute, Error, FnArg, GenericArgument, ImplItem, ImplItemFn, ItemImpl, Lifetime, Meta, PathArguments, Receiver,
-    ReceiverKind, Result, Token, Type, Visibility,
+    Attribute, Error, FnArg, GenericArgument, GenericParam, ImplItem, ImplItemFn, ItemImpl, Lifetime, Meta, Pat,
+    PathArguments, Receiver, ReceiverKind, Result, Safety, Token, Type, Visibility,
 };
 
 struct ImplCtx {
@@ -51,12 +52,12 @@ pub fn expand(mut item: ItemImpl, unique: &str) -> TokenStream {
         // error is the only one.
         let original = name_self_in_partial(f.to_token_stream(), &self_path);
         match expand_method(&ctx, &f, borrows, &self_path) {
-            Ok(Method { helper, carrier }) => {
+            Ok(Method { method, helper, carrier }) => {
                 if helper.is_some() {
-                    // The method itself may now be reachable only through its helper.
+                    // The method itself may be unused: `partial!` calls the helper.
                     body.extend(quote!(#[allow(dead_code)]));
                 }
-                body.extend(original);
+                body.extend(method.unwrap_or(original));
                 body.extend(helper);
                 carriers.extend(carrier);
             }
@@ -120,6 +121,8 @@ fn strip_borrows(item: &mut ItemImpl) {
 }
 
 struct Method {
+    /// The method rewritten to call its helper; `None` leaves it as written.
+    method: Option<TokenStream>,
     helper: Option<TokenStream>,
     carrier: Option<TokenStream>,
 }
@@ -177,7 +180,7 @@ fn expand_method(ctx: &ImplCtx, f: &ImplItemFn, borrows: Vec<Attribute>, self_pa
                     ),
                 ));
             }
-            return Ok(Method { helper: None, carrier: None });
+            return Ok(Method { method: None, helper: None, carrier: None });
         }
         [attr] => attr,
         [_, second, ..] => return Err(Error::new_spanned(second, "duplicate #[borrows] attribute")),
@@ -186,7 +189,10 @@ fn expand_method(ctx: &ImplCtx, f: &ImplItemFn, borrows: Vec<Attribute>, self_pa
     let spec = match parse_spec(attr)? {
         // The whole `self`: an ordinary method, emitted as written. Its
         // carrier only lets `__call!` explain why it cannot be called on a view.
-        Spec::Whole => return Ok(Method { helper: None, carrier: Some(carrier(ctx, &f.sig, exported, quote!(*))) }),
+        Spec::Whole => {
+            let carrier = Some(carrier(ctx, &f.sig, exported, quote!(*)));
+            return Ok(Method { method: None, helper: None, carrier });
+        }
         Spec::Fields(fields) => fields,
     };
     let Some(receiver) = receiver else {
@@ -204,7 +210,7 @@ fn expand_method(ctx: &ImplCtx, f: &ImplItemFn, borrows: Vec<Attribute>, self_pa
 
     // Lifetime that stands for the borrow of `self`.
     let mut sig = f.sig.clone();
-    let lt = match self_ref.lifetime {
+    let lt = match self_ref.lifetime.clone() {
         Some(lt) => lt,
         None => {
             sig.generics.params.insert(0, syn::parse_quote!('__s));
@@ -239,6 +245,7 @@ fn expand_method(ctx: &ImplCtx, f: &ImplItemFn, borrows: Vec<Attribute>, self_pa
         fields.push((field, mutable));
     }
     ElideToSelf(&lt).visit_return_type_mut(&mut sig.output);
+    let method = delegate(ctx, f, receiver, &self_ref, &fields, &sig.ident);
 
     // In the body the handles sit in a local struct, the helper's own small
     // view: `self.a` becomes `__self.a.a`, the same shape as in `partial!`.
@@ -276,16 +283,136 @@ fn expand_method(ctx: &ImplCtx, f: &ImplItemFn, borrows: Vec<Attribute>, self_pa
     body.set_span(f.block.brace_token.span.join());
 
     // Everything except docs is kept on the helper (`#[cfg]`, `#[inline]`, ..).
+    // The body is the user's and normally it is compiled only here, so its
+    // lints stay on. The ones allowed are those that the added parameters
+    // could trigger, and those about the types in a signature, which the
+    // method reports for the same types. If the method keeps its own copy of
+    // the body, that copy has the warnings and this one stays quiet.
     let attrs = f.attrs.iter().filter(|a| !a.path().is_ident("doc"));
     let (vis, defaultness) = (&f.vis, &f.modifiers.defaultness);
+    let lints = match method {
+        Some(_) => quote! {
+            clippy::too_many_arguments, clippy::needless_lifetimes, clippy::extra_unused_lifetimes,
+            clippy::borrowed_box, clippy::box_collection, clippy::vec_box, clippy::rc_buffer, clippy::rc_mutex,
+            clippy::redundant_allocation, clippy::option_option, clippy::linkedlist, clippy::type_complexity
+        },
+        None => quote!(dead_code, unused_mut, unused_variables, clippy::all),
+    };
     let helper = quote! {
         #[doc(hidden)]
-        #[allow(dead_code, unused_mut, unused_variables, clippy::all)]
+        #[allow(#lints)]
         #(#attrs)*
         #vis #defaultness #sig #body
     };
 
-    Ok(Method { helper: Some(helper), carrier: Some(carrier(ctx, &f.sig, exported, carrier_spec)) })
+    Ok(Method { method, helper: Some(helper), carrier: Some(carrier(ctx, &f.sig, exported, carrier_spec)) })
+}
+
+/// The method as the user declared it, with a body that splits `self` and
+/// calls the helper, so that the user's body exists (and is compiled, and
+/// reports its errors) once. `None` if the call cannot be written: the method
+/// then keeps its own copy of the body.
+fn delegate(
+    ctx: &ImplCtx,
+    f: &ImplItemFn,
+    receiver: &Receiver,
+    self_ref: &SelfRef,
+    fields: &[(Ident, bool)],
+    helper: &Ident,
+) -> Option<TokenStream> {
+    let shape = self_ref.shape.as_ref()?;
+    if f.sig.variadic.is_some() {
+        return None;
+    }
+    // Names of this function's own: they cannot collide with the parameters.
+    let site = Span::mixed_site();
+    let mut sig = f.sig.clone();
+    let mut args = Vec::new();
+    for (k, input) in sig.inputs.iter_mut().enumerate() {
+        match input {
+            FnArg::Receiver(r) => r.mutability = None,
+            // `#[cfg]` on a parameter: an argument cannot be removed the same way.
+            FnArg::Typed(p) if !p.attrs.is_empty() => return None,
+            FnArg::Typed(p) => args.push(match &mut *p.pat {
+                Pat::Ident(id) if id.by_ref.is_none() && id.subpat.is_none() => {
+                    id.mutability = None;
+                    id.ident.clone()
+                }
+                // A pattern is matched in the helper; here it gets a name.
+                pat => {
+                    let name = format_ident!("__arg{k}", span = site);
+                    *pat = syn::parse_quote!(#name);
+                    name
+                }
+            }),
+        }
+    }
+
+    // From the receiver to a plain reference to `Self`. A smart pointer behind
+    // the reference is left to deref coercion at the call below. Out of a
+    // `Pin`, a `&mut` comes only for `Self: Unpin`, which is what assigning to
+    // a field through the `Pin` would require as well.
+    let any_mut = fields.iter().any(|(_, mutable)| *mutable);
+    let self_token = &receiver.self_token;
+    let at = receiver.span();
+    let pin = quote_spanned!(at=> ::core::pin::Pin);
+    let this = match (shape, any_mut, self_ref.mutable) {
+        (Shape::Reference, ..) => quote!(#self_token),
+        (Shape::Pinned, true, _) => quote_spanned!(at=> #pin::get_mut(#self_token)),
+        (Shape::Pinned, false, true) => quote_spanned!(at=> #pin::get_ref(#pin::into_ref(#self_token))),
+        (Shape::Pinned, false, false) => quote_spanned!(at=> #pin::get_ref(#self_token)),
+    };
+    // A method that changes no field splits a `&Self`.
+    let split = if any_mut { quote_spanned!(at=> __as_partial_view) } else { quote_spanned!(at=> __as_shared_view) };
+    let (this_var, view) = (Ident::new("__this", site.located_at(at)), Ident::new("__view", site));
+    // The struct's macro takes a handle out of the view, so that a name that
+    // is not a field gets the macro's own error and not the compiler's as well.
+    let prefix = &ctx.ty_prefix;
+    let field_macro = Ident::new(&names::field_macro(&ctx.ty_name), Span::call_site());
+    let handles = fields.iter().map(|(field, mutable)| {
+        let handle = quote!(#prefix #field_macro!(@get [#view] #field));
+        match (any_mut, mutable) {
+            (false, _) => handle,
+            (true, true) => quote!(&mut *#handle),
+            (true, false) => quote!(&*#handle),
+        }
+    });
+
+    // Type and const parameters are passed on by name: one that appears only
+    // in the body could not be inferred. Lifetimes are inferred.
+    let generics: Vec<&Ident> = sig
+        .generics
+        .params
+        .iter()
+        .filter_map(|p| match p {
+            GenericParam::Type(t) => Some(&t.ident),
+            GenericParam::Const(c) => Some(&c.ident),
+            GenericParam::Lifetime(_) => None,
+        })
+        .collect();
+    let turbofish = (!generics.is_empty()).then(|| quote!(::<#(#generics),*>));
+    let mut call = quote!(Self::#helper #turbofish (::core::marker::PhantomData, #(#args,)* #(#handles),*));
+    if matches!(sig.safety, Safety::Unsafe(_)) {
+        call = quote!(unsafe { #call });
+    }
+    if sig.asyncness.is_some() {
+        call = quote!(#call.await);
+    }
+
+    // The method is a thin wrapper now; let other crates inline it.
+    let inline = (!f.attrs.iter().any(|a| a.path().is_ident("inline"))).then(|| quote!(#[inline]));
+    let (attrs, vis, defaultness) = (&f.attrs, &f.vis, &f.modifiers.defaultness);
+    Some(quote! {
+        #(#attrs)*
+        #inline
+        // The helper shares the method's attributes, `#[deprecated]` included.
+        #[allow(deprecated)]
+        #vis #defaultness #sig {
+            let #this_var = #this;
+            let #view = Self::#split(#this_var);
+            #call
+        }
+    })
 }
 
 /// The carrier: a hidden macro that knows which fields a method borrows. It is
@@ -322,6 +449,16 @@ struct SelfRef {
     /// A named lifetime of the reference, if it has one.
     lifetime: Option<Lifetime>,
     mutable: bool,
+    /// Where the reference is in the receiver type, if that is a place from
+    /// which a reference to `Self` can be taken out.
+    shape: Option<Shape>,
+}
+
+enum Shape {
+    /// `&self`, `self: &Self`, `self: &mut Box<Self>`: the reference is outermost.
+    Reference,
+    /// `self: Pin<&mut Self>`, `self: Pin<&Box<Self>>`.
+    Pinned,
 }
 
 /// Field borrows make sense for a receiver that borrows `self`: `&self`,
@@ -329,13 +466,15 @@ struct SelfRef {
 /// `self: &Self`, `self: &mut Box<Self>` or `self: Pin<&mut Self>`. The
 /// compiler elides return lifetimes to that reference in all of these.
 fn self_reference(receiver: &Receiver, method: &Ident) -> Result<SelfRef> {
-    let (lifetime, mutable) = match &receiver.kind {
-        ReceiverKind::Reference(_, lifetime, mutability) => (lifetime.clone(), mutability.is_some()),
+    let (lifetime, mutable, shape) = match &receiver.kind {
+        ReceiverKind::Reference(_, lifetime, mutability) => {
+            (lifetime.clone(), mutability.is_some(), Some(Shape::Reference))
+        }
         ReceiverKind::Typed(_, ty) => {
             let mut refs = Vec::new();
             references(ty, &mut refs);
             match refs.as_slice() {
-                [(lifetime, mutable)] => (lifetime.clone(), *mutable),
+                [(lifetime, mutable)] => (lifetime.clone(), *mutable, shape(ty)),
                 [] => return Err(by_value(receiver, method)),
                 _ => {
                     return Err(Error::new_spanned(
@@ -348,7 +487,26 @@ fn self_reference(receiver: &Receiver, method: &Ident) -> Result<SelfRef> {
         }
         _ => return Err(by_value(receiver, method)),
     };
-    Ok(SelfRef { lifetime: lifetime.filter(|l| l.ident != "_"), mutable })
+    Ok(SelfRef { lifetime: lifetime.filter(|l| l.ident != "_"), mutable, shape })
+}
+
+fn shape(ty: &Type) -> Option<Shape> {
+    match ty {
+        Type::Paren(p) => shape(&p.elem),
+        Type::Group(g) => shape(&g.elem),
+        Type::Reference(_) => Some(Shape::Reference),
+        Type::Path(p) => {
+            let last = p.path.segments.last()?;
+            let PathArguments::AngleBracketed(args) = &last.arguments else { return None };
+            match args.args.first() {
+                Some(GenericArgument::Type(inner)) if last.ident == "Pin" && args.args.len() == 1 => {
+                    matches!(shape(inner), Some(Shape::Reference)).then_some(Shape::Pinned)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 fn by_value(receiver: &Receiver, method: &Ident) -> Error {

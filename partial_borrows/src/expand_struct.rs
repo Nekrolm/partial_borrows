@@ -1,4 +1,4 @@
-//! `#[partial_borrows] struct`: field handles, the view and the split.
+//! `#[partial_borrows] struct`: field handles, the views and the splits.
 
 use crate::names;
 use proc_macro2::{Group, Ident, Span, TokenStream, TokenTree};
@@ -22,6 +22,7 @@ pub fn expand(item: &ItemStruct, unique: &str) -> Result<TokenStream> {
     let handles: Vec<Ident> = fields.iter().map(|f| Ident::new(&names::handle(name, f), Span::call_site())).collect();
 
     let view = Ident::new(&names::view(name), Span::call_site());
+    let shared = Ident::new(&names::shared_view(name), Span::call_site());
     let witness = Ident::new(names::WITNESS, Span::call_site());
     let runtime = Ident::new(&names::runtime(name), Span::call_site());
     let field_macro = Ident::new(&names::field_macro(name), Span::call_site());
@@ -31,11 +32,16 @@ pub fn expand(item: &ItemStruct, unique: &str) -> Result<TokenStream> {
     let mut view_generics = item.generics.clone();
     view_generics.params.insert(0, syn::parse_quote!('__v));
     let (view_decl, _, _) = view_generics.split_for_impl();
-    let args = item.generics.params.iter().map(|p| match p {
-        GenericParam::Lifetime(l) => l.lifetime.to_token_stream(),
-        GenericParam::Type(t) => t.ident.to_token_stream(),
-        GenericParam::Const(c) => c.ident.to_token_stream(),
-    });
+    let args: Vec<TokenStream> = item
+        .generics
+        .params
+        .iter()
+        .map(|p| match p {
+            GenericParam::Lifetime(l) => l.lifetime.to_token_stream(),
+            GenericParam::Type(t) => t.ident.to_token_stream(),
+            GenericParam::Const(c) => c.ident.to_token_stream(),
+        })
+        .collect();
 
     let field_list = fields.iter().map(|f| format!("`{}`", names::plain(f))).collect::<Vec<_>>().join(", ");
     let no_field = format!("struct `{}` has no field `{{}}`; its fields are: {}", names::plain(name), field_list);
@@ -51,7 +57,7 @@ pub fn expand(item: &ItemStruct, unique: &str) -> Result<TokenStream> {
         // even if the field type does not mention them.
         #(
             #[doc(hidden)]
-            #[allow(non_camel_case_types, dead_code)]
+            #[allow(non_camel_case_types, dead_code, clippy::all)]
             #[repr(transparent)]
             #vis struct #handles #impl_generics #where_clause {
                 __owner: ::core::marker::PhantomData<fn() -> #self_ty>,
@@ -70,21 +76,43 @@ pub fn expand(item: &ItemStruct, unique: &str) -> Result<TokenStream> {
             #(pub #fields: &'__v mut #handles #ty_generics,)*
         }
 
+        // The same split of a `&self`. Nothing but a method that delegates to
+        // its helper uses it: `partial!` always splits a `&mut`.
+        #[doc(hidden)]
+        #[allow(non_camel_case_types, dead_code)]
+        #vis struct #shared #view_decl #where_clause {
+            pub #witness: ::core::marker::PhantomData<fn() -> #self_ty>,
+            pub __borrow: ::core::marker::PhantomData<&'__v ()>,
+            #(pub #fields: &'__v #handles #ty_generics,)*
+        }
+
+        // SAFETY (of the generated code, both functions): a handle is
+        // `#[repr(transparent)]` over the field type (its other member is a
+        // `PhantomData`), so the two have the same layout and the pointer
+        // casts are valid. Each new reference has the lifetime of the
+        // reference to the field it is made from, and is unique or shared as
+        // that one is. These casts are the only `unsafe` the macros generate.
         #[allow(dead_code)]
         impl #impl_generics #self_ty #where_clause {
             #[doc(hidden)]
             #[inline(always)]
             #[allow(unsafe_code)]
-            #vis fn __partial_view(&mut self) -> #view<'_, #(#args),*> {
+            #vis const fn __as_partial_view(&mut self) -> #view<'_, #(#args),*> {
                 #view {
                     #witness: ::core::marker::PhantomData,
                     __borrow: ::core::marker::PhantomData,
-                    // SAFETY (of the generated code): the handle is
-                    // `#[repr(transparent)]` over the field type (its other
-                    // member is a `PhantomData`), so the two have the same
-                    // layout and the pointer cast is valid. The new reference
-                    // has the lifetime and uniqueness of `&mut self.field`.
                     #(#fields: unsafe { &mut *(&mut self.#fields as *mut #field_tys as *mut #handles #ty_generics) },)*
+                }
+            }
+
+            #[doc(hidden)]
+            #[inline(always)]
+            #[allow(unsafe_code)]
+            #vis const fn __as_shared_view(&self) -> #shared<'_, #(#args),*> {
+                #shared {
+                    #witness: ::core::marker::PhantomData,
+                    __borrow: ::core::marker::PhantomData,
+                    #(#fields: unsafe { &*(&self.#fields as *const #field_tys as *const #handles #ty_generics) },)*
                 }
             }
         }
@@ -97,9 +125,14 @@ pub fn expand(item: &ItemStruct, unique: &str) -> Result<TokenStream> {
         #vis use ::partial_borrows as #runtime;
 
         // Field name -> handle type, for the helpers' signatures. A name in
-        // `#[borrows(..)]` that is not a field ends up in the last arm.
+        // `#[borrows(..)]` that is not a field ends up in the last arm. The
+        // `@get` arms give a delegating method its handles out of a view; for
+        // an unknown field they repeat the error of the last arm word for
+        // word, and the compiler shows identical errors once.
         #[doc(hidden)]
         macro_rules! #raw_field_macro {
+            #((@get [$($view:tt)*] #fields) => { $($view)*.#fields };)*
+            (@get [$($view:tt)*] $other:ident) => { #runtime::__no_field! { $other #no_field } };
             #(([$($p:tt)*] #fields [$($g:tt)*]) => { $($p)* #handles <$($g)*> };)*
             ([$($p:tt)*] $other:ident [$($g:tt)*]) => { $($p)* #runtime::__no_field! { $other #no_field } };
         }
