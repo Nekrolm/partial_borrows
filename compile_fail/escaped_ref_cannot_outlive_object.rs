@@ -1,4 +1,6 @@
 //~ E0597
+//~ `v` does not live long enough
+//~! originates in
 use demo_lib::vecs::MyVec;
 use partial_borrows::partial;
 fn main() {

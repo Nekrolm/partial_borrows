@@ -121,6 +121,34 @@ mod tests {
     }
 
     #[test]
+    fn public_fields_are_public_through_a_view() {
+        let mut g = demo_lib::graph::Graph::sample();
+        let label = partial!(g: demo_lib::graph::Graph => {
+            let nodes = g.nodes_mut();      // mut nodes
+            g.label.push_str("nodes: ");    // `label` is `pub`, so this crate may touch it
+            g.label.push_str(&nodes.count().to_string());
+            g.touch();                      // mut revision, a `pub(crate)` field of the library
+            &g.label
+        });
+        assert_eq!(label, "nodes: 2");
+        // (That private and `pub(crate)` fields stay out of reach is checked in
+        // compile_fail/private_field_from_other_crate.rs and
+        // compile_fail/crate_field_from_other_crate.rs.)
+    }
+
+    #[test]
+    fn struct_parameters_are_inferred_before_the_arguments() {
+        // `T` comes from `v`, as with a receiver, so the argument coerces to it.
+        let mut v: MyVec<Box<dyn std::fmt::Debug>> = MyVec::new(Vec::new());
+        partial!(v: demo_lib::vecs::MyVec => {
+            v.push(Box::new(1));
+            v.push(Box::new("two"));
+            assert_eq!(v.len(), 2);
+        });
+        assert_eq!(format!("{:?}", v.iter().collect::<Vec<_>>()), r#"[1, "two"]"#);
+    }
+
+    #[test]
     fn carriers_can_be_imported_instead_of_writing_the_path() {
         use demo_lib::vecs::*;
         let mut v = MyVec::new(vec![1.5]);
