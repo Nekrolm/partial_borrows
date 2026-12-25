@@ -1,5 +1,6 @@
 //! Receivers other than plain `&self` / `&mut self`.
 #![deny(warnings)]
+#![forbid(unsafe_code)]
 // The odd receivers are the point of this file.
 #![allow(clippy::needless_arbitrary_self_type, clippy::needless_lifetimes, clippy::borrowed_box, clippy::boxed_local)]
 

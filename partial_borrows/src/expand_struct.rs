@@ -92,11 +92,13 @@ pub fn expand(item: &ItemStruct, unique: &str) -> Result<TokenStream> {
         // casts are valid. Each new reference has the lifetime of the
         // reference to the field it is made from, and is unique or shared as
         // that one is. These casts are the only `unsafe` the macros generate.
+        // There is no `#[allow(unsafe_code)]` here on purpose: the lint does
+        // not look into the output of a macro from another crate, while an
+        // `allow` would be an error in a crate with `#![forbid(unsafe_code)]`.
         #[allow(dead_code)]
         impl #impl_generics #self_ty #where_clause {
             #[doc(hidden)]
             #[inline(always)]
-            #[allow(unsafe_code)]
             #vis const fn __as_partial_view(&mut self) -> #view<'_, #(#args),*> {
                 #view {
                     #witness: ::core::marker::PhantomData,
@@ -107,7 +109,6 @@ pub fn expand(item: &ItemStruct, unique: &str) -> Result<TokenStream> {
 
             #[doc(hidden)]
             #[inline(always)]
-            #[allow(unsafe_code)]
             #vis const fn __as_shared_view(&self) -> #shared<'_, #(#args),*> {
                 #shared {
                     #witness: ::core::marker::PhantomData,
