@@ -111,6 +111,10 @@ fn take_borrows(attrs: &mut Vec<Attribute>) -> Vec<Attribute> {
     borrows
 }
 
+fn is_inline_never(a: &Attribute) -> bool {
+    a.path().is_ident("inline") && a.parse_args::<Ident>().is_ok_and(|arg| arg == "never")
+}
+
 /// Used on the error path so that the stray helper attribute does not add noise.
 fn strip_borrows(item: &mut ItemImpl) {
     for it in &mut item.items {
@@ -400,8 +404,11 @@ fn delegate(
     }
 
     // The method is a thin wrapper now; let other crates inline it.
-    let inline = (!f.attrs.iter().any(|a| a.path().is_ident("inline"))).then(|| quote!(#[inline]));
-    let (attrs, vis, defaultness) = (&f.attrs, &f.vis, &f.modifiers.defaultness);
+    // `#[inline(never)]` is about the user's body, which is in the helper: on
+    // the wrapper too it would turn every call into two.
+    let attrs: Vec<_> = f.attrs.iter().filter(|a| !is_inline_never(a)).collect();
+    let inline = (!attrs.iter().any(|a| a.path().is_ident("inline"))).then(|| quote!(#[inline]));
+    let (vis, defaultness) = (&f.vis, &f.modifiers.defaultness);
     Some(quote! {
         #(#attrs)*
         #inline
@@ -614,4 +621,38 @@ fn name_self_in_partial(ts: TokenStream, ty: &TokenStream) -> TokenStream {
         out.extend([TokenTree::Group(ng)]);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `inline` attributes of the method `m` and of its helper.
+    fn inline_attrs(attr: TokenStream) -> [Vec<String>; 2] {
+        let item = syn::parse_quote! {
+            impl S {
+                #attr
+                #[borrows(mut a)]
+                fn m(&mut self) { self.a += 1; }
+            }
+        };
+        let file: syn::File = syn::parse2(expand(item, "test")).unwrap();
+        let Some(syn::Item::Impl(block)) = file.items.first() else { panic!("no impl block") };
+        ["m", "__partial_m"].map(|name| {
+            let method = block.items.iter().find_map(|it| match it {
+                ImplItem::Fn(f) if f.sig.ident == name => Some(f),
+                _ => None,
+            });
+            let attrs = &method.unwrap().attrs;
+            attrs.iter().filter(|a| a.path().is_ident("inline")).map(|a| a.to_token_stream().to_string()).collect()
+        })
+    }
+
+    #[test]
+    fn inline_never_stays_on_the_helper_only() {
+        let text = |ts: TokenStream| vec![ts.to_string()];
+        assert_eq!(inline_attrs(quote!(#[inline(never)])), [text(quote!(#[inline])), text(quote!(#[inline(never)]))]);
+        assert_eq!(inline_attrs(quote!(#[inline(always)])), [text(quote!(#[inline(always)])), text(quote!(#[inline(always)]))]);
+        assert_eq!(inline_attrs(quote!()), [text(quote!(#[inline])), vec![]]);
+    }
 }
