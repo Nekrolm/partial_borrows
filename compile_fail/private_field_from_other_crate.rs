@@ -1,4 +1,7 @@
 //~ E0616
+//~ field `buf` of struct `demo_lib::vecs::__MyVec__f_buf` is private
+//~ private_field_from_other_crate.rs:10:11
+//~! originates in
 use demo_lib::vecs::MyVec;
 use partial_borrows::partial;
 fn main() {

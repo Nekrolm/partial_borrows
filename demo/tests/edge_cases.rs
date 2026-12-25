@@ -5,6 +5,7 @@
 use partial_borrows::{partial, partial_borrows};
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::marker::PhantomData;
 
 // Lifetime + bounded type + const generic + default + where clause + `Self` in a field type.
 #[partial_borrows]
@@ -162,4 +163,82 @@ fn struct_declared_inside_a_function() {
     let (a_hits, d_hits) = Counter::sync(&mut c, &mut d);
     assert_eq!((*a_hits, *d_hits), (7, 0));
     assert_eq!(c.hit_both(&mut d), 8 + 1);
+}
+
+// Qualifiers on methods, a turbofish with nested brackets, arguments with
+// `<` and `>` in them, and a method that awaits.
+#[test]
+fn qualified_methods_and_turbofish() {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    #[partial_borrows]
+    struct Cell {
+        value: u32,
+        log: Vec<String>,
+    }
+    #[partial_borrows]
+    impl Cell {
+        #[borrows(value)]
+        const fn get(&self) -> u32 {
+            self.value
+        }
+        #[borrows(mut value)]
+        const fn set(&mut self, value: u32) -> &mut u32 {
+            self.value = value;
+            &mut self.value
+        }
+        /// # Safety
+        /// None needed: it only shows that `unsafe fn` is passed through.
+        #[borrows(mut log)]
+        unsafe fn note(&mut self, msg: &str) {
+            self.log.push(msg.to_string());
+        }
+        #[borrows(mut log, value)]
+        async fn record(&mut self, extra: impl Future<Output = u32>) -> usize {
+            let extra = extra.await;
+            self.log.push(format!("{}", self.get() + extra));
+            self.log.len()
+        }
+        #[borrows(mut log)]
+        fn convert<A: Into<B>, B: ToString>(&mut self, a: A, keep: bool, also: bool) -> Option<&String> {
+            if keep && also {
+                let b: B = a.into();
+                self.log.push(b.to_string());
+            }
+            self.log.last()
+        }
+    }
+
+    let mut c = Cell { value: 1, log: Vec::new() };
+    partial!(c: Cell => {
+        let value = c.set(5);                           // mut value
+        unsafe { c.note("set") };                       // mut log
+        *value += 1;
+        let (a, b) = (1, 2);
+        let last = c.convert::<Box<u8>, Box<u8>>(Box::new(7), a > b, b > a);
+        assert_eq!(last.map(String::as_str), Some("set"));
+        let last = c.convert::<u8, u64>(7, a < b, b > a);
+        assert_eq!(last.map(String::as_str), Some("7"));
+    });
+    let n = {
+        let mut fut = pin!(async {
+            partial!(c: Cell => {
+                let value = c.get();
+                c.record(async move { value }).await
+            })
+        });
+        match fut.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(n) => n,
+            Poll::Pending => unreachable!(),
+        }
+    };
+    assert_eq!((n, c.log.last().unwrap().as_str()), (3, "12"));
+    // The helper of a `const fn` method is a `const fn` as well.
+    const fn bump(witness: PhantomData<fn() -> Cell>, value: &mut __Cell__f_value) -> u32 {
+        *Cell::__partial_set(witness, 5, value) += 1;
+        Cell::__partial_get(witness, value)
+    }
+    assert_eq!(bump(PhantomData, c.__partial_view().value), 6);
 }

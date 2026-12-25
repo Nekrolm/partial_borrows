@@ -1,4 +1,7 @@
 //~ E0502
+//~ cannot borrow `*v.buf` as mutable because it is also borrowed as immutable
+//~ overlap_shared_mut.rs:11:17
+//~! originates in
 use demo_lib::vecs::MyVec;
 use partial_borrows::partial;
 fn main() {

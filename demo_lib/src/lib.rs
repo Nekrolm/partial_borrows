@@ -113,6 +113,9 @@ pub mod graph {
         nodes: Vec<Node>,
         edges: Vec<Edge>,
         detached: usize,
+        /// A public field: other crates may use it through a view as well.
+        pub label: String,
+        pub(crate) revision: u32,
     }
 
     #[partial_borrows]
@@ -137,6 +140,12 @@ pub mod graph {
         #[borrows(detached)]
         pub fn detached(&self) -> usize {
             self.detached
+        }
+
+        #[borrows(mut revision)]
+        pub fn touch(&mut self) -> u32 {
+            self.revision += 1;
+            self.revision
         }
 
         /// The classic example: iterate nodes mutably while editing edges.

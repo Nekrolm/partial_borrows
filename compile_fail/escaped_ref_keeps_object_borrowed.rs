@@ -1,4 +1,6 @@
 //~ E0502
+//~ cannot borrow `v` as immutable because it is also borrowed as mutable
+//~! originates in
 use demo_lib::vecs::MyVec;
 use partial_borrows::partial;
 fn main() {
