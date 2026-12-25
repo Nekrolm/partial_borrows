@@ -127,19 +127,19 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     // function takes N arguments" would be off. (Arguments that do not parse
     // as expressions are left for the compiler to report.)
     let parse_args = Punctuated::<syn::Expr, Token![,]>::parse_terminated;
-    if let Ok(args) = parse_args.parse2(call.args.clone()) {
-        if args.len() != call.arity {
-            let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-            return Err(Error::new(
-                call.args_span,
-                format!(
-                    "method `{}` takes {} but {} supplied",
-                    call.declared,
-                    plural(call.arity, "argument", "arguments"),
-                    plural(args.len(), "was", "were")
-                ),
-            ));
-        }
+    if let Ok(args) = parse_args.parse2(call.args.clone())
+        && args.len() != call.arity
+    {
+        let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        return Err(Error::new(
+            call.args_span,
+            format!(
+                "method `{}` takes {} but {} supplied",
+                call.declared,
+                plural(call.arity, "argument", "arguments"),
+                plural(args.len(), "was", "were")
+            ),
+        ));
     }
 
     // What the caller can lend has to cover what the method borrows.

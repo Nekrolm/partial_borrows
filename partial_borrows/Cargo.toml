@@ -1,7 +1,9 @@
 [package]
 name = "partial_borrows"
 version = "0.1.0"
-edition = "2021"
+# The span edition of a generated `impl Future` decides what it captures: 2024
+# means every lifetime in scope, as for an `async fn`, in callers of any edition.
+edition = "2024"
 
 [lib]
 proc-macro = true
