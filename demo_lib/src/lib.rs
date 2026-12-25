@@ -1,6 +1,8 @@
 //! A library crate with private fields, to check that `partial!` works from
 //! another crate without exposing them.
 
+// The generated code passes this: see `expand_struct.rs`.
+#![forbid(unsafe_code)]
 #![allow(clippy::len_without_is_empty)]
 
 pub mod vecs {

@@ -1,4 +1,5 @@
 //! Uses `demo_lib` from another crate: fields of `MyVec` are private here.
+#![forbid(unsafe_code)]
 
 use demo_lib::graph::Graph;
 use demo_lib::vecs::MyVec;
