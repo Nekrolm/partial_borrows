@@ -11,7 +11,7 @@ use syn::spanned::Spanned;
 use syn::visit_mut::{self, VisitMut};
 use syn::{
     Attribute, Error, FnArg, GenericArgument, GenericParam, ImplItem, ImplItemFn, ItemImpl, Lifetime, Meta, Pat,
-    PathArguments, Receiver, ReceiverKind, Result, Safety, Token, Type, Visibility,
+    PathArguments, Receiver, ReceiverKind, Result, ReturnType, Safety, Token, Type, Visibility,
 };
 
 struct ImplCtx {
@@ -203,13 +203,13 @@ fn expand_method(ctx: &ImplCtx, f: &ImplItemFn, borrows: Vec<Attribute>, self_pa
         return Err(Error::new_spanned(attr, "#[borrows] can only be applied to methods with a `self` receiver"));
     };
     let self_ref = self_reference(receiver, name)?;
-    if !self_ref.mutable {
-        if let Some((field, _)) = spec.iter().find(|(_, mutable)| *mutable) {
-            return Err(Error::new(
-                field.span(),
-                "`mut` borrow of a field requires a `&mut self` receiver; this method takes `self` by shared reference",
-            ));
-        }
+    if !self_ref.mutable
+        && let Some((field, _)) = spec.iter().find(|(_, mutable)| *mutable)
+    {
+        return Err(Error::new(
+            field.span(),
+            "`mut` borrow of a field requires a `&mut self` receiver; this method takes `self` by shared reference",
+        ));
     }
 
     // Lifetime that stands for the borrow of `self`.
@@ -283,7 +283,17 @@ fn expand_method(ctx: &ImplCtx, f: &ImplItemFn, borrows: Vec<Attribute>, self_pa
     };
     let stmts: TokenStream = f.block.stmts.iter().map(ToTokens::to_token_stream).collect();
     let stmts = rewriter.rewrite(name_self_in_partial(stmts, self_path));
-    let mut body = Group::new(proc_macro2::Delimiter::Brace, quote!(#prelude #stmts));
+    let mut body = Group::new(proc_macro2::Delimiter::Brace, stmts);
+    body.set_span(f.block.brace_token.span.join());
+    // A delegating method already has an explicit future; so can its helper.
+    let content = match future_output(&sig).filter(|_| method.is_some()) {
+        Some(output) => explicit_future(&mut sig, &output, prelude, &body),
+        None => {
+            let stmts = body.stream();
+            quote!(#prelude #stmts)
+        }
+    };
+    let mut body = Group::new(proc_macro2::Delimiter::Brace, content);
     body.set_span(f.block.brace_token.span.join());
 
     // Everything except docs is kept on the helper (`#[cfg]`, `#[inline]`, ..).
@@ -399,8 +409,12 @@ fn delegate(
     if matches!(sig.safety, Safety::Unsafe(_)) {
         call = quote!(unsafe { #call });
     }
-    if sig.asyncness.is_some() {
-        call = quote!(#call.await);
+    // An `async` method returns the helper's future as it is. Awaiting it here
+    // would wrap it in a second future with its own copy of the handles.
+    match async_output(&sig) {
+        Some(output) => return_future(&mut sig, &output),
+        None if sig.asyncness.is_some() => call = quote!(#call.await),
+        None => {}
     }
 
     // The method is a thin wrapper now; let other crates inline it.
@@ -420,6 +434,98 @@ fn delegate(
             #call
         }
     })
+}
+
+/// The type an `async fn` resolves to, if `impl Future<Output = ..>` can name
+/// it: `!` is unstable there.
+fn async_output(sig: &syn::Signature) -> Option<Type> {
+    sig.asyncness.as_ref()?;
+    match &sig.output {
+        ReturnType::Default => Some(syn::parse_quote!(())),
+        ReturnType::Type(_, ty) if matches!(**ty, Type::Never(_)) => None,
+        ReturnType::Type(_, ty) => Some((**ty).clone()),
+    }
+}
+
+/// The same, if a `let` in the body can name it too: `impl Trait` cannot be
+/// written there.
+fn future_output(sig: &syn::Signature) -> Option<Type> {
+    struct HasImpl(bool);
+    impl VisitMut for HasImpl {
+        fn visit_type_impl_trait_mut(&mut self, _: &mut syn::TypeImplTrait) {
+            self.0 = true;
+        }
+        // A type macro may expand to anything.
+        fn visit_type_macro_mut(&mut self, _: &mut syn::TypeMacro) {
+            self.0 = true;
+        }
+    }
+    let mut output = async_output(sig)?;
+    let mut has_impl = HasImpl(false);
+    has_impl.visit_type_mut(&mut output);
+    (!has_impl.0).then_some(output)
+}
+
+/// `async fn f() -> T` to `fn f() -> impl Future<Output = T>`. Like an
+/// `async fn`, the result captures every lifetime in scope, elided ones
+/// included: that is the rule of edition 2024, and the edition is that of the
+/// `impl` token, so of this crate and not of the user's.
+fn return_future(sig: &mut syn::Signature, output: &Type) {
+    sig.asyncness = None;
+    sig.output = syn::parse_quote!(-> impl ::core::future::Future<Output = #output>);
+}
+
+/// Turns the signature of an `async` helper into that of a plain `fn` and
+/// returns its new body. An `async fn` stores every parameter twice, as an
+/// argument and as a local, which for the handles is a pointer per field for
+/// nothing. An `async` block uses the handles right where it captured them.
+fn explicit_future(sig: &mut syn::Signature, output: &Type, prelude: TokenStream, body: &Group) -> TokenStream {
+    return_future(sig, output);
+    // The user's own parameters are moved into the block the way an `async fn`
+    // does it, so that they are dropped at the same time and in the same order.
+    let site = Span::mixed_site();
+    let mut params = TokenStream::new();
+    for (k, input) in sig.inputs.iter_mut().enumerate() {
+        let FnArg::Typed(p) = input else { continue };
+        match &mut *p.pat {
+            Pat::Ident(id) if id.ident == names::WITNESS || id.ident.to_string().starts_with("__f_") => {}
+            Pat::Ident(id) if id.by_ref.is_none() && id.subpat.is_none() => {
+                let pat = id.clone();
+                id.mutability = None;
+                let name = &id.ident;
+                params.extend(quote!(let #pat = #name;));
+            }
+            pat => {
+                let name = format_ident!("__arg{k}", span = site);
+                params.extend(quote!(let #name = #name; let #pat = #name;));
+                *pat = syn::parse_quote!(#name);
+            }
+        }
+    }
+    // Unlike an `async fn`, a block does not know its type in advance, and
+    // coercions in the body (`Box<T>` to `Box<dyn Trait>`) would fail. The
+    // first `return` tells it, before the compiler gets to the user's code.
+    // An error about the type points to that `return`: it has the span of the
+    // declared type.
+    let at = output.span();
+    let ret = Ident::new("__ret", at);
+    let hint = quote_spanned!(at=> return #ret;);
+    let block = quote! {
+        if let ::core::option::Option::Some(#ret) = ::core::option::Option::<#output>::None {
+            #hint
+        }
+        #params
+        let #ret: #output = #body;
+        #[allow(unreachable_code)]
+        return #ret;
+    };
+    // The block has the span of the user's body: for a block that comes from a
+    // macro the compiler does not name what it captured, `__self.a.a` included.
+    let at = body.span();
+    let mut block = Group::new(proc_macro2::Delimiter::Brace, block);
+    block.set_span(at);
+    let block = quote_spanned!(at=> async move #block);
+    quote!(#prelude #block)
 }
 
 /// The carrier: a hidden macro that knows which fields a method borrows. It is

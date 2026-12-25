@@ -125,11 +125,13 @@ impl Rewriter {
         // Optional turbofish, then the argument list => method call.
         let mut j = i + 3;
         let mut turbofish = TokenStream::new();
-        if is_punct(toks.get(j), ':') && is_punct(toks.get(j + 1), ':') && is_punct(toks.get(j + 2), '<') {
-            if let Some((ts, len)) = parse_turbofish(&toks[j..]) {
-                turbofish = ts;
-                j += len;
-            }
+        if is_punct(toks.get(j), ':')
+            && is_punct(toks.get(j + 1), ':')
+            && is_punct(toks.get(j + 2), '<')
+            && let Some((ts, len)) = parse_turbofish(&toks[j..])
+        {
+            turbofish = ts;
+            j += len;
         }
         match toks.get(j) {
             Some(TokenTree::Group(args)) if args.delimiter() == Delimiter::Parenthesis => {

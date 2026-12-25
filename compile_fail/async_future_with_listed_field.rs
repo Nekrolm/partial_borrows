@@ -1,4 +1,4 @@
-//~ future cannot be sent between threads safely
+//~ `*mut u8` cannot be sent between threads safely
 //~ async_future_with_listed_field.rs:21:14
 //~ aborting due to 1 previous error
 use partial_borrows::partial_borrows;
@@ -10,7 +10,7 @@ unsafe impl Send for S {}
 impl S {
     #[borrows(mut n)]
     async fn n(&mut self) -> u8 { self.n }
-    // The future holds a handle to `raw`, not the struct.
+    // The future holds a handle to `raw`, which the body uses, not the struct.
     #[borrows(mut raw)]
     async fn raw(&mut self) -> bool { self.raw.is_null() }
 }
