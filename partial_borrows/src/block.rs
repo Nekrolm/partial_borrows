@@ -87,7 +87,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             Some(expr) => quote!((#expr)),
             None => quote!(#name),
         };
-        lets.extend(quote_spanned!(name.span()=> let #view = #object.__partial_view();));
+        lets.extend(quote_spanned!(name.span()=> let #view = #object.__as_partial_view();));
 
         let mut segments: Vec<&Ident> = ty.segments.iter().map(|s| &s.ident).collect();
         let ty_name = segments.pop().expect("a path has a segment").clone();
@@ -102,7 +102,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         });
     }
 
-    // `{ let v = v.__partial_view(); <user statements> }`. The view holds
+    // `{ let v = v.__as_partial_view(); <user statements> }`. The view holds
     // `&'a mut Handle` references, and reborrowing through them is not tied to
     // the view variable itself, so the block's value may borrow for all of 'a.
     let body = Rewriter { vars }.rewrite(body);

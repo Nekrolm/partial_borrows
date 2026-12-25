@@ -240,5 +240,5 @@ fn qualified_methods_and_turbofish() {
         *Cell::__partial_set(witness, 5, value) += 1;
         Cell::__partial_get(witness, value)
     }
-    assert_eq!(bump(PhantomData, c.__partial_view().value), 6);
+    assert_eq!(bump(PhantomData, c.__as_partial_view().value), 6);
 }

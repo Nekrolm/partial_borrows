@@ -22,6 +22,11 @@ pub fn view(ty: &Ident) -> String {
     format!("__{}__View", plain(ty))
 }
 
+/// The same split behind a shared reference: `__Type__Shared`.
+pub fn shared_view(ty: &Ident) -> String {
+    format!("__{}__Shared", plain(ty))
+}
+
 /// Carrier macro of a method. The name shows up in "cannot find macro"
 /// errors when a method has no `#[borrows]`, so it is worded for that case.
 pub fn carrier(ty: &Ident, method: &Ident) -> String {
