@@ -1,0 +1,8 @@
+[package]
+name = "demo"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+partial_borrows = { path = "../partial_borrows" }
+demo_lib = { path = "../demo_lib" }

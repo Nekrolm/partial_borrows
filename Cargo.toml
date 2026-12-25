@@ -1,0 +1,3 @@
+[workspace]
+resolver = "2"
+members = ["partial_borrows", "demo_lib", "demo"]
